@@ -83,6 +83,8 @@ type stubTelegramBot struct {
 	getFileCalls         int
 	setReactionCalls     int
 
+	sendMessageParams []*tgbot.SendMessageParams
+
 	sendErr    error
 	getFileErr error
 	file       *models.File
@@ -94,9 +96,10 @@ func newStubTelegramBot() *stubTelegramBot {
 	}
 }
 
-func (b *stubTelegramBot) SendMessage(_ context.Context, _ *tgbot.SendMessageParams) (*models.Message, error) {
+func (b *stubTelegramBot) SendMessage(_ context.Context, params *tgbot.SendMessageParams) (*models.Message, error) {
 	b.mu.Lock()
 	b.sendMessageCalls++
+	b.sendMessageParams = append(b.sendMessageParams, params)
 	b.mu.Unlock()
 	if b.sendErr != nil {
 		return nil, b.sendErr
@@ -216,6 +219,14 @@ func (b *stubTelegramBot) SendMessageCallCount() int {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.sendMessageCalls
+}
+
+func (b *stubTelegramBot) SentMessageParams() []*tgbot.SendMessageParams {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	out := make([]*tgbot.SendMessageParams, len(b.sendMessageParams))
+	copy(out, b.sendMessageParams)
+	return out
 }
 
 func (b *stubTelegramBot) SendChatActionCallCount() int {
@@ -1036,3 +1047,131 @@ func TestProgressStyleProviderInterface(t *testing.T) {
 	}
 }
 
+func TestSplitBubbles(t *testing.T) {
+	tests := []struct {
+		name  string
+		input string
+		want  []string
+	}{
+		{name: "no blank line stays single", input: "one\ntwo", want: []string{"one\ntwo"}},
+		{name: "blank line splits", input: "one\n\ntwo", want: []string{"one", "two"}},
+		{name: "multiple blank lines collapse", input: "one\n\n\n\ntwo", want: []string{"one", "two"}},
+		{name: "whitespace-only line counts as blank", input: "one\n  \ntwo", want: []string{"one", "two"}},
+		{name: "CRLF tolerated", input: "one\r\n\r\ntwo", want: []string{"one", "two"}},
+		{name: "leading and trailing blanks dropped", input: "\n\none\n\ntwo\n\n", want: []string{"one", "two"}},
+		{name: "segments are trimmed", input: "  one  \n\n  two  ", want: []string{"one", "two"}},
+		{name: "all blank yields none", input: "\n\n \n\n", want: nil},
+		{name: "empty yields none", input: "", want: nil},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := splitBubbles(tc.input)
+			if len(got) != len(tc.want) {
+				t.Fatalf("splitBubbles(%q) = %v, want %v", tc.input, got, tc.want)
+			}
+			for i := range got {
+				if got[i] != tc.want[i] {
+					t.Fatalf("splitBubbles(%q)[%d] = %q, want %q", tc.input, i, got[i], tc.want[i])
+				}
+			}
+		})
+	}
+}
+
+// newConnectedBubblePlatform returns a Platform with the stub bot published,
+// so Reply/Send reach the bot directly.
+func newConnectedBubblePlatform(split bool, bot *stubTelegramBot) *Platform {
+	p := &Platform{token: "token", httpClient: &http.Client{}, splitOnBlankLines: split}
+	p.publishBot(bot, &models.User{ID: 1, Username: "testbot"})
+	return p
+}
+
+func TestReplySplitsOnBlankLines(t *testing.T) {
+	bot := newStubTelegramBot()
+	p := newConnectedBubblePlatform(true, bot)
+
+	err := p.Reply(context.Background(), replyContext{chatID: 1, messageID: 42}, "one\n\ntwo\n\nthree")
+	if err != nil {
+		t.Fatalf("Reply: %v", err)
+	}
+	params := bot.SentMessageParams()
+	if len(params) != 3 {
+		t.Fatalf("SendMessage calls = %d, want 3", len(params))
+	}
+	wantTexts := []string{"one", "two", "three"}
+	for i, want := range wantTexts {
+		if params[i].Text != want {
+			t.Fatalf("bubble %d text = %q, want %q", i, params[i].Text, want)
+		}
+	}
+	// Only the first bubble threads as a reply to the triggering message.
+	if params[0].ReplyParameters == nil || params[0].ReplyParameters.MessageID != 42 {
+		t.Fatalf("first bubble ReplyParameters = %+v, want reply to message 42", params[0].ReplyParameters)
+	}
+	for i := 1; i < len(params); i++ {
+		if params[i].ReplyParameters != nil {
+			t.Fatalf("bubble %d unexpectedly carries ReplyParameters %+v", i, params[i].ReplyParameters)
+		}
+	}
+}
+
+func TestSendSplitsOnBlankLines(t *testing.T) {
+	bot := newStubTelegramBot()
+	p := newConnectedBubblePlatform(true, bot)
+
+	err := p.Send(context.Background(), replyContext{chatID: 1, messageID: 42}, "one\n\ntwo")
+	if err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	params := bot.SentMessageParams()
+	if len(params) != 2 {
+		t.Fatalf("SendMessage calls = %d, want 2", len(params))
+	}
+	for i, want := range []string{"one", "two"} {
+		if params[i].Text != want {
+			t.Fatalf("bubble %d text = %q, want %q", i, params[i].Text, want)
+		}
+		if params[i].ReplyParameters != nil {
+			t.Fatalf("Send bubble %d unexpectedly carries ReplyParameters %+v", i, params[i].ReplyParameters)
+		}
+	}
+}
+
+func TestReplySplitDisabledSendsSingleMessage(t *testing.T) {
+	bot := newStubTelegramBot()
+	p := newConnectedBubblePlatform(false, bot)
+
+	err := p.Reply(context.Background(), replyContext{chatID: 1, messageID: 42}, "one\n\ntwo")
+	if err != nil {
+		t.Fatalf("Reply: %v", err)
+	}
+	params := bot.SentMessageParams()
+	if len(params) != 1 {
+		t.Fatalf("SendMessage calls = %d, want 1 (split disabled)", len(params))
+	}
+	if params[0].Text != "one\n\ntwo" {
+		t.Fatalf("text = %q, want unsplit content", params[0].Text)
+	}
+}
+
+func TestReplySingleBubbleKeepsExactPath(t *testing.T) {
+	bot := newStubTelegramBot()
+	p := newConnectedBubblePlatform(true, bot)
+
+	// Content without blank lines must behave exactly as before the option
+	// existed: one message, threaded as a reply.
+	err := p.Reply(context.Background(), replyContext{chatID: 1, messageID: 42}, "just one paragraph")
+	if err != nil {
+		t.Fatalf("Reply: %v", err)
+	}
+	params := bot.SentMessageParams()
+	if len(params) != 1 {
+		t.Fatalf("SendMessage calls = %d, want 1", len(params))
+	}
+	if params[0].Text != "just one paragraph" {
+		t.Fatalf("text = %q, want %q", params[0].Text, "just one paragraph")
+	}
+	if params[0].ReplyParameters == nil || params[0].ReplyParameters.MessageID != 42 {
+		t.Fatalf("ReplyParameters = %+v, want reply to message 42", params[0].ReplyParameters)
+	}
+}

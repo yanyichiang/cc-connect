@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -110,6 +111,7 @@ type Platform struct {
 	groupReplyAll         bool
 	shareSessionInChannel bool
 	enableReactions       bool
+	splitOnBlankLines     bool
 	progressStyle         string // "legacy" | "compact" — telegram has no rich card, so "card" is mapped to "compact"
 	httpClient            *http.Client
 
@@ -163,6 +165,7 @@ func New(opts map[string]any) (core.Platform, error) {
 	groupReplyAll, _ := opts["group_reply_all"].(bool)
 	shareSessionInChannel, _ := opts["share_session_in_channel"].(bool)
 	enableReactions, _ := opts["enable_reactions"].(bool)
+	splitOnBlankLines, _ := opts["split_on_blank_lines"].(bool)
 
 	// Default to "compact" so streaming edits work out of the box. Telegram has
 	// no rich card UI, so "card" is normalized to "compact". Users can opt out
@@ -188,6 +191,7 @@ func New(opts map[string]any) (core.Platform, error) {
 		groupReplyAll:         groupReplyAll,
 		shareSessionInChannel: shareSessionInChannel,
 		enableReactions:       enableReactions,
+		splitOnBlankLines:     splitOnBlankLines,
 		progressStyle:         progressStyle,
 		httpClient:            httpClient,
 	}, nil
@@ -1035,6 +1039,25 @@ func isCommand(msg *models.Message) bool {
 	return false
 }
 
+// blankLineRe matches a bubble boundary: a newline, then a line containing
+// only horizontal whitespace (or a stray \r from CRLF input), then the
+// following newline(s).
+var blankLineRe = regexp.MustCompile(`\n[\t \r]*\n+`)
+
+// splitBubbles splits content into separate chat bubbles at blank lines.
+// Segments are trimmed and empty ones dropped, so leading, trailing, and
+// repeated blank lines never produce empty messages.
+func splitBubbles(content string) []string {
+	parts := blankLineRe.Split(content, -1)
+	bubbles := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if s := strings.TrimSpace(part); s != "" {
+			bubbles = append(bubbles, s)
+		}
+	}
+	return bubbles
+}
+
 func (p *Platform) Reply(ctx context.Context, rctx any, content string) error {
 	rc, ok := rctx.(replyContext)
 	if !ok {
@@ -1045,41 +1068,18 @@ func (p *Platform) Reply(ctx context.Context, rctx any, content string) error {
 		return err
 	}
 
-	html := core.MarkdownToSimpleHTML(content)
-	params := &tgbot.SendMessageParams{
-		ChatID:          rc.chatID,
-		MessageThreadID: rc.threadID,
-		Text:            html,
-		ParseMode:       models.ParseModeHTML,
-		ReplyParameters: &models.ReplyParameters{MessageID: rc.messageID},
-	}
-
-	if _, err := bot.SendMessage(ctx, params); err != nil {
-		errMsg := err.Error()
-		// Handle HTML parsing errors by falling back to plain text
-		if strings.Contains(errMsg, "can't parse") {
-			slog.Warn("telegram: HTML rejected by Telegram, sending as plain text",
-				"method", "Reply",
-				"error", errMsg,
-				"html_prefix", truncateForLog(html, 200),
-				"html_len", len(html),
-			)
-			params.Text = content
-			params.ParseMode = ""
-			_, err = bot.SendMessage(ctx, params)
-		} else if strings.Contains(errMsg, "message is too long") {
-			// Handle message too long by splitting and sending as multiple messages
-			slog.Warn("telegram: message too long, splitting into chunks",
-				"method", "Reply",
-				"html_len", len(html),
-			)
-			return p.sendChunked(ctx, bot, rc, html)
-		}
-		if err != nil {
-			return fmt.Errorf("telegram: send: %w", err)
+	if p.splitOnBlankLines {
+		if bubbles := splitBubbles(content); len(bubbles) > 1 {
+			for i, bubble := range bubbles {
+				// Only the first bubble is threaded as a reply to the user.
+				if err := p.sendOne(ctx, bot, rc, bubble, i == 0); err != nil {
+					return err
+				}
+			}
+			return nil
 		}
 	}
-	return nil
+	return p.sendOne(ctx, bot, rc, content, true)
 }
 
 // Send sends a new message (not a reply)
@@ -1093,6 +1093,23 @@ func (p *Platform) Send(ctx context.Context, rctx any, content string) error {
 		return err
 	}
 
+	if p.splitOnBlankLines {
+		if bubbles := splitBubbles(content); len(bubbles) > 1 {
+			for _, bubble := range bubbles {
+				if err := p.sendOne(ctx, bot, rc, bubble, false); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+	}
+	return p.sendOne(ctx, bot, rc, content, false)
+}
+
+// sendOne delivers one message with the standard fallbacks: HTML that
+// Telegram rejects is re-sent as plain text, and over-long text goes through
+// sendChunked. asReply threads the message under the triggering user message.
+func (p *Platform) sendOne(ctx context.Context, bot telegramBot, rc replyContext, content string, asReply bool) error {
 	html := core.MarkdownToSimpleHTML(content)
 	params := &tgbot.SendMessageParams{
 		ChatID:          rc.chatID,
@@ -1100,13 +1117,16 @@ func (p *Platform) Send(ctx context.Context, rctx any, content string) error {
 		Text:            html,
 		ParseMode:       models.ParseModeHTML,
 	}
+	if asReply {
+		params.ReplyParameters = &models.ReplyParameters{MessageID: rc.messageID}
+	}
 
 	if _, err := bot.SendMessage(ctx, params); err != nil {
 		errMsg := err.Error()
 		// Handle HTML parsing errors by falling back to plain text
 		if strings.Contains(errMsg, "can't parse") {
 			slog.Warn("telegram: HTML rejected by Telegram, sending as plain text",
-				"method", "Send",
+				"method", "sendOne",
 				"error", errMsg,
 				"html_prefix", truncateForLog(html, 200),
 				"html_len", len(html),
@@ -1117,7 +1137,7 @@ func (p *Platform) Send(ctx context.Context, rctx any, content string) error {
 		} else if strings.Contains(errMsg, "message is too long") {
 			// Handle message too long by splitting and sending as multiple messages
 			slog.Warn("telegram: message too long, splitting into chunks",
-				"method", "Send",
+				"method", "sendOne",
 				"html_len", len(html),
 			)
 			return p.sendChunked(ctx, bot, rc, html)
