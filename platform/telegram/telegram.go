@@ -108,12 +108,20 @@ type botFactory func(token string, onUpdate func(context.Context, *models.Update
 type Platform struct {
 	token                 string
 	allowFrom             string
+	botAllowFrom          string
 	groupReplyAll         bool
 	shareSessionInChannel bool
 	enableReactions       bool
 	splitOnBlankLines     bool
 	progressStyle         string // "legacy" | "compact" — telegram has no rich card, so "card" is mapped to "compact"
 	httpClient            *http.Client
+	botExplicitTargetOnly bool
+	botMaxConsecutive     int
+	botMinInterval        time.Duration
+	botSafetyMu           sync.Mutex
+	botConsecutive        map[int64]int
+	botMuted              map[int64]bool
+	botLastAccepted       map[string]time.Time
 
 	mu                  sync.RWMutex
 	bot                 telegramBot
@@ -143,6 +151,7 @@ func New(opts map[string]any) (core.Platform, error) {
 	}
 	allowFrom, _ := opts["allow_from"].(string)
 	core.CheckAllowFrom("telegram", allowFrom)
+	botAllowFrom, _ := opts["bot_allow_from"].(string)
 
 	// Build HTTP client with optional proxy support.
 	// Timeout must exceed the server-side long-poll duration (pollTimeout − 1s = 59s)
@@ -166,6 +175,9 @@ func New(opts map[string]any) (core.Platform, error) {
 	shareSessionInChannel, _ := opts["share_session_in_channel"].(bool)
 	enableReactions, _ := opts["enable_reactions"].(bool)
 	splitOnBlankLines, _ := opts["split_on_blank_lines"].(bool)
+	botExplicitTargetOnly, _ := opts["bot_explicit_target_only"].(bool)
+	botMaxConsecutive := telegramIntOption(opts["bot_max_consecutive_messages"])
+	botMinInterval := time.Duration(telegramIntOption(opts["bot_min_interval_seconds"])) * time.Second
 
 	// Default to "compact" so streaming edits work out of the box. Telegram has
 	// no rich card UI, so "card" is normalized to "compact". Users can opt out
@@ -188,13 +200,33 @@ func New(opts map[string]any) (core.Platform, error) {
 	return &Platform{
 		token:                 token,
 		allowFrom:             allowFrom,
+		botAllowFrom:          botAllowFrom,
 		groupReplyAll:         groupReplyAll,
 		shareSessionInChannel: shareSessionInChannel,
 		enableReactions:       enableReactions,
 		splitOnBlankLines:     splitOnBlankLines,
 		progressStyle:         progressStyle,
 		httpClient:            httpClient,
+		botExplicitTargetOnly: botExplicitTargetOnly,
+		botMaxConsecutive:     botMaxConsecutive,
+		botMinInterval:        botMinInterval,
+		botConsecutive:        make(map[int64]int),
+		botMuted:              make(map[int64]bool),
+		botLastAccepted:       make(map[string]time.Time),
 	}, nil
+}
+
+func telegramIntOption(v any) int {
+	switch n := v.(type) {
+	case int:
+		return n
+	case int64:
+		return int(n)
+	case float64:
+		return int(n)
+	default:
+		return 0
+	}
 }
 
 func (p *Platform) Name() string { return "telegram" }
@@ -434,9 +466,26 @@ func (p *Platform) handleMessage(ctx context.Context, msg *models.Message) {
 	channelKey := buildChannelKey(msg.Chat.ID, threadID)
 
 	userID := strconv.FormatInt(msg.From.ID, 10)
-	if !core.AllowList(p.allowFrom, userID) {
+	authorized := core.AllowList(p.allowFrom, userID)
+	if isGroup && msg.From.IsBot && core.AllowList(p.botAllowFrom, userID) {
+		authorized = true
+	}
+	if !authorized {
 		slog.Debug("telegram: message from unauthorized user", "user", userID)
 		return
+	}
+	if isGroup {
+		if msg.From.IsBot {
+			if p.botExplicitTargetOnly && !p.isExplicitlyDirectedAtBot(msg) {
+				slog.Debug("telegram: ignoring bot message without explicit target", "chat", msg.Chat.ID, "sender", msg.From.ID)
+				return
+			}
+			if !p.acceptBotMessage(msg.Chat.ID, msg.From.ID, time.Now()) {
+				return
+			}
+		} else {
+			p.resetBotSafety(msg.Chat.ID)
+		}
 	}
 
 	chatName := ""
@@ -1028,6 +1077,81 @@ func (p *Platform) isDirectedAtBot(msg *models.Message) bool {
 
 	slog.Debug("telegram: ignoring group message not directed at bot", "chat", msg.Chat.ID, "bot", botName, "text", msg.Text, "entities", msg.Entities)
 	return false
+}
+
+// isExplicitlyDirectedAtBot is the bot-to-bot routing gate. Unlike
+// isDirectedAtBot it deliberately rejects plain commands and reply chains:
+// another bot must name this bot in a command suffix or @mention each turn.
+func (p *Platform) isExplicitlyDirectedAtBot(msg *models.Message) bool {
+	p.mu.RLock()
+	self := p.selfUser
+	p.mu.RUnlock()
+	if self == nil {
+		return false
+	}
+	botName := self.Username
+
+	if isCommand(msg) {
+		cmdEnd := len(msg.Text)
+		if spaceIdx := strings.Index(msg.Text, " "); spaceIdx > 0 {
+			cmdEnd = spaceIdx
+		}
+		if atIdx := strings.Index(msg.Text[:cmdEnd], "@"); atIdx > 0 {
+			return strings.EqualFold(msg.Text[atIdx+1:cmdEnd], botName)
+		}
+		return false
+	}
+
+	for _, entitySet := range []struct {
+		text     string
+		entities []models.MessageEntity
+	}{{msg.Text, msg.Entities}, {msg.Caption, msg.CaptionEntities}} {
+		for _, e := range entitySet.entities {
+			if e.Type != models.MessageEntityTypeMention {
+				continue
+			}
+			mention := extractEntityText(entitySet.text, e.Offset, e.Length)
+			if strings.EqualFold(mention, "@"+botName) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (p *Platform) acceptBotMessage(chatID, senderID int64, now time.Time) bool {
+	p.botSafetyMu.Lock()
+	defer p.botSafetyMu.Unlock()
+	if p.botMuted[chatID] {
+		slog.Warn("telegram: bot loop breaker active", "chat", chatID, "sender", senderID)
+		return false
+	}
+	key := fmt.Sprintf("%d:%d", chatID, senderID)
+	if last := p.botLastAccepted[key]; p.botMinInterval > 0 && !last.IsZero() && now.Sub(last) < p.botMinInterval {
+		slog.Warn("telegram: bot message rate limited", "chat", chatID, "sender", senderID)
+		return false
+	}
+	p.botLastAccepted[key] = now
+	p.botConsecutive[chatID]++
+	if p.botMaxConsecutive > 0 && p.botConsecutive[chatID] > p.botMaxConsecutive {
+		p.botMuted[chatID] = true
+		slog.Warn("telegram: bot loop breaker tripped", "chat", chatID, "sender", senderID, "limit", p.botMaxConsecutive)
+		return false
+	}
+	return true
+}
+
+func (p *Platform) resetBotSafety(chatID int64) {
+	p.botSafetyMu.Lock()
+	defer p.botSafetyMu.Unlock()
+	delete(p.botConsecutive, chatID)
+	delete(p.botMuted, chatID)
+	prefix := strconv.FormatInt(chatID, 10) + ":"
+	for key := range p.botLastAccepted {
+		if strings.HasPrefix(key, prefix) {
+			delete(p.botLastAccepted, key)
+		}
+	}
 }
 
 func isCommand(msg *models.Message) bool {

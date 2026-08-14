@@ -862,6 +862,70 @@ func TestIsDirectedAtBot(t *testing.T) {
 	}
 }
 
+func TestBotToBotExplicitTargetRejectsReplyOnly(t *testing.T) {
+	p := &Platform{selfUser: &models.User{ID: 42, Username: "mybot"}}
+	msg := &models.Message{
+		Text:           "continuing because this is a reply",
+		From:           &models.User{ID: 7, IsBot: true},
+		ReplyToMessage: &models.Message{From: &models.User{ID: 42, IsBot: true}},
+	}
+	if p.isExplicitlyDirectedAtBot(msg) {
+		t.Fatal("reply-only bot message must not count as an explicit target")
+	}
+}
+
+func TestBotToBotExplicitTargetAcceptsMentionAndTargetedCommand(t *testing.T) {
+	p := &Platform{selfUser: &models.User{ID: 42, Username: "mybot"}}
+	mention := &models.Message{
+		Text:     "please ask @mybot",
+		Entities: []models.MessageEntity{{Type: models.MessageEntityTypeMention, Offset: 11, Length: 6}},
+	}
+	if !p.isExplicitlyDirectedAtBot(mention) {
+		t.Fatal("explicit @mention should be accepted")
+	}
+	targetedCommand := &models.Message{
+		Text:     "/ask@mybot hello",
+		Entities: []models.MessageEntity{{Type: models.MessageEntityTypeBotCommand, Offset: 0, Length: 10}},
+	}
+	if !p.isExplicitlyDirectedAtBot(targetedCommand) {
+		t.Fatal("targeted command should be accepted")
+	}
+	plainCommand := &models.Message{
+		Text:     "/ask hello",
+		Entities: []models.MessageEntity{{Type: models.MessageEntityTypeBotCommand, Offset: 0, Length: 4}},
+	}
+	if p.isExplicitlyDirectedAtBot(plainCommand) {
+		t.Fatal("plain command from another bot must not be accepted")
+	}
+}
+
+func TestBotLoopBreakerAndHumanReset(t *testing.T) {
+	p := &Platform{
+		botMaxConsecutive: 3,
+		botMinInterval:    2 * time.Second,
+		botConsecutive:    make(map[int64]int),
+		botMuted:          make(map[int64]bool),
+		botLastAccepted:   make(map[string]time.Time),
+	}
+	base := time.Unix(100, 0)
+	if !p.acceptBotMessage(10, 20, base) {
+		t.Fatal("first bot message should be accepted")
+	}
+	if p.acceptBotMessage(10, 20, base.Add(time.Second)) {
+		t.Fatal("too-fast bot message should be rate limited")
+	}
+	if !p.acceptBotMessage(10, 20, base.Add(2*time.Second)) || !p.acceptBotMessage(10, 20, base.Add(4*time.Second)) {
+		t.Fatal("messages through the configured consecutive limit should be accepted")
+	}
+	if p.acceptBotMessage(10, 20, base.Add(6*time.Second)) {
+		t.Fatal("message beyond the consecutive limit should trip the breaker")
+	}
+	p.resetBotSafety(10)
+	if !p.acceptBotMessage(10, 20, base.Add(7*time.Second)) {
+		t.Fatal("human reset should reopen bot routing immediately")
+	}
+}
+
 func TestHandleMessageWithForumTopic(t *testing.T) {
 	handled := make(chan *core.Message, 1)
 	p := &Platform{
