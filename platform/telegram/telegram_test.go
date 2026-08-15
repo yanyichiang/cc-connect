@@ -1239,3 +1239,142 @@ func TestReplySingleBubbleKeepsExactPath(t *testing.T) {
 		t.Fatalf("ReplyParameters = %+v, want reply to message 42", params[0].ReplyParameters)
 	}
 }
+
+// botTextMessage builds a group text message from a whitelisted peer bot.
+// mention, when non-empty, is attached as a mention entity at offset 0.
+func botTextMessage(chatID, senderID int64, id int, text, mention string) *models.Message {
+	msg := &models.Message{
+		ID:   id,
+		Text: text,
+		Date: int(time.Now().Unix()),
+		From: &models.User{ID: senderID, IsBot: true, Username: "peerbot"},
+		Chat: models.Chat{ID: chatID, Type: models.ChatTypeSupergroup, Title: "Test Group"},
+	}
+	if mention != "" {
+		msg.Entities = []models.MessageEntity{{Type: models.MessageEntityTypeMention, Offset: 0, Length: len(mention)}}
+	}
+	return msg
+}
+
+// newBurstTestPlatform returns a Platform wired for bot-burst tests: peer bot
+// 7 is whitelisted, humans use ID 99, and the handler records dispatches.
+func newBurstTestPlatform(window time.Duration, maxConsecutive int) (*Platform, func() []*core.Message) {
+	var mu sync.Mutex
+	var got []*core.Message
+	p := &Platform{
+		token:                 "token",
+		httpClient:            &http.Client{},
+		allowFrom:             "99",
+		botAllowFrom:          "7",
+		botExplicitTargetOnly: true,
+		botMaxConsecutive:     maxConsecutive,
+		botBurstWindow:        window,
+		botConsecutive:        make(map[int64]int),
+		botMuted:              make(map[int64]bool),
+		botLastAccepted:       make(map[string]time.Time),
+		botBursts:             make(map[string]*botBurst),
+	}
+	p.selfUser = &models.User{ID: 42, Username: "mybot"}
+	p.handler = func(_ core.Platform, msg *core.Message) {
+		mu.Lock()
+		got = append(got, msg)
+		mu.Unlock()
+	}
+	return p, func() []*core.Message {
+		mu.Lock()
+		defer mu.Unlock()
+		out := make([]*core.Message, len(got))
+		copy(out, got)
+		return out
+	}
+}
+
+func TestBotBurstAggregatesBubbles(t *testing.T) {
+	p, got := newBurstTestPlatform(60*time.Millisecond, 3)
+
+	p.handleMessage(context.Background(), botTextMessage(100, 7, 1, "@mybot first", "@mybot"))
+	p.handleMessage(context.Background(), botTextMessage(100, 7, 2, "second", ""))
+	p.handleMessage(context.Background(), botTextMessage(100, 7, 3, "third", ""))
+
+	time.Sleep(200 * time.Millisecond)
+	msgs := got()
+	if len(msgs) != 1 {
+		t.Fatalf("dispatches = %d, want 1 aggregated burst", len(msgs))
+	}
+	if want := "first\n\nsecond\n\nthird"; msgs[0].Content != want {
+		t.Fatalf("Content = %q, want %q", msgs[0].Content, want)
+	}
+	if msgs[0].SessionKey != "telegram:100:7" {
+		t.Fatalf("SessionKey = %q, want %q", msgs[0].SessionKey, "telegram:100:7")
+	}
+}
+
+func TestBotBurstDropsUndirectedWithoutBurst(t *testing.T) {
+	p, got := newBurstTestPlatform(60*time.Millisecond, 3)
+
+	p.handleMessage(context.Background(), botTextMessage(100, 7, 1, "just a stray bubble", ""))
+
+	time.Sleep(200 * time.Millisecond)
+	if msgs := got(); len(msgs) != 0 {
+		t.Fatalf("dispatches = %d, want 0 (undirected bot message dropped)", len(msgs))
+	}
+}
+
+func TestBotBurstWindowZeroRestoresPerMessageGating(t *testing.T) {
+	p, got := newBurstTestPlatform(0, 3)
+
+	p.handleMessage(context.Background(), botTextMessage(100, 7, 1, "@mybot first", "@mybot"))
+	p.handleMessage(context.Background(), botTextMessage(100, 7, 2, "second", ""))
+
+	time.Sleep(100 * time.Millisecond)
+	msgs := got()
+	if len(msgs) != 1 {
+		t.Fatalf("dispatches = %d, want 1 (only the directed message)", len(msgs))
+	}
+	if msgs[0].Content != "first" {
+		t.Fatalf("Content = %q, want %q (no aggregation when disabled)", msgs[0].Content, "first")
+	}
+}
+
+func TestBotBurstCountsOneTurnForBreaker(t *testing.T) {
+	p, got := newBurstTestPlatform(50*time.Millisecond, 1)
+
+	// Burst 1: three bubbles, one directed — costs exactly one turn.
+	p.handleMessage(context.Background(), botTextMessage(100, 7, 1, "@mybot one", "@mybot"))
+	p.handleMessage(context.Background(), botTextMessage(100, 7, 2, "two", ""))
+	p.handleMessage(context.Background(), botTextMessage(100, 7, 3, "three", ""))
+	time.Sleep(150 * time.Millisecond)
+
+	// Burst 2 exceeds the consecutive limit (1) and is muted.
+	p.handleMessage(context.Background(), botTextMessage(100, 7, 4, "@mybot again", "@mybot"))
+	time.Sleep(150 * time.Millisecond)
+
+	// Burst 3 while muted is dropped too.
+	p.handleMessage(context.Background(), botTextMessage(100, 7, 5, "@mybot still here", "@mybot"))
+	time.Sleep(150 * time.Millisecond)
+
+	if msgs := got(); len(msgs) != 1 {
+		t.Fatalf("dispatches before human reset = %d, want 1", len(msgs))
+	}
+
+	// A human message resets the breaker.
+	human := &models.Message{
+		ID:   6,
+		Text: "hi",
+		Date: int(time.Now().Unix()),
+		From: &models.User{ID: 99, Username: "alice"},
+		Chat: models.Chat{ID: 100, Type: models.ChatTypeSupergroup, Title: "Test Group"},
+	}
+	p.handleMessage(context.Background(), human)
+
+	p.handleMessage(context.Background(), botTextMessage(100, 7, 7, "@mybot back", "@mybot"))
+	time.Sleep(150 * time.Millisecond)
+
+	msgs := got()
+	if len(msgs) != 2 {
+		t.Fatalf("dispatches after human reset = %d, want 2", len(msgs))
+	}
+	if msgs[1].Content != "back" {
+		t.Fatalf("second burst Content = %q, want %q", msgs[1].Content, "back")
+	}
+}

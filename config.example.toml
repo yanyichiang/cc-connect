@@ -1108,6 +1108,11 @@ app_secret = "your-feishu-app-secret"
 # share_session_in_channel = false  # If true, all users in a group share one agent session / 群聊共享会话
 # enable_reactions = false  # If true, add ⚡ reaction to incoming messages / 设为 true 收到消息时添加 ⚡ 表情
 # split_on_blank_lines = false  # If true, split each reply into multiple bubbles at blank lines / 设为 true 按空行把回复拆成多条气泡
+# bot_allow_from = ""  # Whitelisted bot user IDs allowed to trigger the agent in groups / 群聊中允许触发 Agent 的 bot 用户 ID
+# bot_explicit_target_only = false  # If true, bots must @mention this bot (or use a targeted command) every turn / 设为 true 时 bot 每轮必须显式 @ 本 bot
+# bot_max_consecutive_messages = 0  # Mute bot messages after N consecutive bot turns without a human message; 0 = off / 连续 N 回合无真人发言后熔断 bot 消息，0 为关闭
+# bot_min_interval_seconds = 0  # Minimum seconds between accepted bursts per bot; 0 = off / 同一 bot 两次受理的最小间隔秒数，0 为关闭
+# bot_burst_window_seconds = 6  # Merge a bot's rapid multi-bubble turn into one message within this window; 0 = off / 在此窗口内把 bot 的连续气泡合并为一条消息，0 为关闭
 # progress_style = "compact"  # Progress rendering: legacy | compact (default). Telegram has no rich card UI,
 #                             # so "card" is normalized to "compact". Set "legacy" to disable streaming edits.
 #                             # 进度展示：legacy | compact（默认）。Telegram 不支持富卡片，"card" 会被规整为 "compact"。

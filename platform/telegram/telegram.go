@@ -118,10 +118,12 @@ type Platform struct {
 	botExplicitTargetOnly bool
 	botMaxConsecutive     int
 	botMinInterval        time.Duration
+	botBurstWindow        time.Duration
 	botSafetyMu           sync.Mutex
 	botConsecutive        map[int64]int
 	botMuted              map[int64]bool
 	botLastAccepted       map[string]time.Time
+	botBursts             map[string]*botBurst
 
 	mu                  sync.RWMutex
 	bot                 telegramBot
@@ -178,6 +180,14 @@ func New(opts map[string]any) (core.Platform, error) {
 	botExplicitTargetOnly, _ := opts["bot_explicit_target_only"].(bool)
 	botMaxConsecutive := telegramIntOption(opts["bot_max_consecutive_messages"])
 	botMinInterval := time.Duration(telegramIntOption(opts["bot_min_interval_seconds"])) * time.Second
+	// Burst aggregation merges a bot's multi-bubble turns (split_on_blank_lines
+	// on the sender side) back into one dispatch, so the explicit-target gate
+	// and the loop breaker see one turn instead of N fragments. Default 6s;
+	// bot_burst_window_seconds = 0 disables it and restores per-message gating.
+	botBurstWindow := 6 * time.Second
+	if v, ok := opts["bot_burst_window_seconds"]; ok {
+		botBurstWindow = time.Duration(telegramIntOption(v)) * time.Second
+	}
 
 	// Default to "compact" so streaming edits work out of the box. Telegram has
 	// no rich card UI, so "card" is normalized to "compact". Users can opt out
@@ -210,9 +220,11 @@ func New(opts map[string]any) (core.Platform, error) {
 		botExplicitTargetOnly: botExplicitTargetOnly,
 		botMaxConsecutive:     botMaxConsecutive,
 		botMinInterval:        botMinInterval,
+		botBurstWindow:        botBurstWindow,
 		botConsecutive:        make(map[int64]int),
 		botMuted:              make(map[int64]bool),
 		botLastAccepted:       make(map[string]time.Time),
+		botBursts:             make(map[string]*botBurst),
 	}, nil
 }
 
@@ -476,6 +488,12 @@ func (p *Platform) handleMessage(ctx context.Context, msg *models.Message) {
 	}
 	if isGroup {
 		if msg.From.IsBot {
+			if p.botBurstWindow > 0 && msg.Text != "" {
+				// Burst aggregation absorbs a whitelisted bot's multi-bubble
+				// turn into a single dispatch (see absorbBotBurst).
+				p.absorbBotBurst(msg)
+				return
+			}
 			if p.botExplicitTargetOnly && !p.isExplicitlyDirectedAtBot(msg) {
 				slog.Debug("telegram: ignoring bot message without explicit target", "chat", msg.Chat.ID, "sender", msg.From.ID)
 				return
@@ -1152,6 +1170,108 @@ func (p *Platform) resetBotSafety(chatID int64) {
 			delete(p.botLastAccepted, key)
 		}
 	}
+}
+
+// botBurst accumulates one bot's multi-message turn. Bots commonly split a
+// single reply into several bubbles (see split_on_blank_lines), and only the
+// first bubble carries the @mention — without aggregation the explicit-target
+// gate would silently drop the remaining content, and the loop breaker would
+// count each bubble as a separate turn.
+type botBurst struct {
+	chatID   int64
+	senderID int64
+	first    *models.Message
+	parts    []string
+	timer    *time.Timer
+}
+
+const (
+	botBurstMaxMessages = 8
+	botBurstMaxChars    = 4000
+)
+
+// absorbBotBurst folds a whitelisted group bot's text message into the
+// pending burst for its (chat, sender). A message that passes the
+// explicit-target gate opens a new burst; while a burst is open, following
+// messages from the same bot append to it regardless of targeting, because
+// they are bubbles of the same turn. The burst is dispatched as one message
+// botBurstWindow after the last bubble arrived.
+func (p *Platform) absorbBotBurst(msg *models.Message) {
+	key := fmt.Sprintf("%d:%d", msg.Chat.ID, msg.From.ID)
+	directed := !p.botExplicitTargetOnly || p.isExplicitlyDirectedAtBot(msg)
+
+	p.botSafetyMu.Lock()
+	defer p.botSafetyMu.Unlock()
+	if p.botMuted[msg.Chat.ID] {
+		slog.Warn("telegram: bot loop breaker active", "chat", msg.Chat.ID, "sender", msg.From.ID)
+		return
+	}
+	b := p.botBursts[key]
+	if b == nil {
+		if !directed {
+			slog.Debug("telegram: ignoring bot message without explicit target", "chat", msg.Chat.ID, "sender", msg.From.ID)
+			return
+		}
+		b = &botBurst{chatID: msg.Chat.ID, senderID: msg.From.ID, first: msg}
+		p.botBursts[key] = b
+	}
+	total := 0
+	for _, part := range b.parts {
+		total += len(part)
+	}
+	switch {
+	case len(b.parts) >= botBurstMaxMessages:
+		slog.Warn("telegram: bot burst message cap reached, dropping bubble", "chat", msg.Chat.ID, "sender", msg.From.ID, "cap", botBurstMaxMessages)
+	case total+len(msg.Text) > botBurstMaxChars:
+		slog.Warn("telegram: bot burst size cap reached, dropping bubble", "chat", msg.Chat.ID, "sender", msg.From.ID, "cap", botBurstMaxChars)
+	default:
+		b.parts = append(b.parts, msg.Text)
+	}
+	if b.timer != nil {
+		b.timer.Stop()
+	}
+	b.timer = time.AfterFunc(p.botBurstWindow, func() { p.flushBotBurst(key) })
+}
+
+// flushBotBurst dispatches a completed burst as a single message. The loop
+// breaker and rate limiter are consulted here, once per burst, so a
+// multi-bubble turn costs exactly one turn of budget.
+func (p *Platform) flushBotBurst(key string) {
+	p.botSafetyMu.Lock()
+	b := p.botBursts[key]
+	delete(p.botBursts, key)
+	p.botSafetyMu.Unlock()
+	if b == nil || len(b.parts) == 0 || p.isStopping() {
+		return
+	}
+	if !p.acceptBotMessage(b.chatID, b.senderID, time.Now()) {
+		return
+	}
+
+	msg := b.first
+	// Bursts only aggregate group messages, so the private-chat thread ID
+	// shortcut does not apply here.
+	threadID := 0
+	if msg.Chat.IsForum {
+		threadID = msg.MessageThreadID
+	}
+	userName := msg.From.Username
+	if userName == "" {
+		userName = strings.TrimSpace(msg.From.FirstName + " " + msg.From.LastName)
+	}
+	text := stripBotMention(strings.Join(b.parts, "\n\n"), p.botUsername())
+	slog.Debug("telegram: dispatching bot burst", "chat", b.chatID, "sender", b.senderID, "bubbles", len(b.parts))
+	p.dispatchMessage(&core.Message{
+		SessionKey: p.buildSessionKey(msg.Chat.ID, threadID, msg.From.ID),
+		Platform:   "telegram",
+		UserID:     strconv.FormatInt(msg.From.ID, 10),
+		UserName:   userName,
+		ChatName:   msg.Chat.Title,
+		Content:    text,
+		MessageID:  strconv.Itoa(msg.ID),
+		ChannelKey: buildChannelKey(msg.Chat.ID, threadID),
+		ReplyCtx:   replyContext{chatID: msg.Chat.ID, threadID: threadID, messageID: msg.ID},
+	}, msg)
 }
 
 func isCommand(msg *models.Message) bool {
