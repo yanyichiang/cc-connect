@@ -502,6 +502,7 @@ func (p *Platform) handleMessage(ctx context.Context, msg *models.Message) {
 				return
 			}
 		} else {
+			p.flushBotBurstsForChat(msg.Chat.ID)
 			p.resetBotSafety(msg.Chat.ID)
 		}
 	}
@@ -1179,9 +1180,12 @@ func (p *Platform) resetBotSafety(chatID int64) {
 // count each bubble as a separate turn.
 type botBurst struct {
 	chatID   int64
+	threadID int
 	senderID int64
 	first    *models.Message
 	parts    []string
+	runes    int
+	generation uint64
 	timer    *time.Timer
 }
 
@@ -1197,50 +1201,87 @@ const (
 // they are bubbles of the same turn. The burst is dispatched as one message
 // botBurstWindow after the last bubble arrived.
 func (p *Platform) absorbBotBurst(msg *models.Message) {
-	key := fmt.Sprintf("%d:%d", msg.Chat.ID, msg.From.ID)
+	threadID := 0
+	if msg.Chat.IsForum {
+		threadID = msg.MessageThreadID
+	}
+	key := fmt.Sprintf("%d:%d:%d", msg.Chat.ID, threadID, msg.From.ID)
 	directed := !p.botExplicitTargetOnly || p.isExplicitlyDirectedAtBot(msg)
 
 	p.botSafetyMu.Lock()
-	defer p.botSafetyMu.Unlock()
 	if p.botMuted[msg.Chat.ID] {
+		p.botSafetyMu.Unlock()
 		slog.Warn("telegram: bot loop breaker active", "chat", msg.Chat.ID, "sender", msg.From.ID)
 		return
 	}
 	b := p.botBursts[key]
+	var flush *botBurst
+	// A second explicitly targeted message is a new logical turn, never a
+	// continuation bubble. Close the previous burst before opening the next.
+	if b != nil && directed {
+		flush = p.detachBotBurstLocked(key, b)
+		b = nil
+	}
 	if b == nil {
 		if !directed {
+			p.botSafetyMu.Unlock()
+			p.dispatchBotBurst(flush)
 			slog.Debug("telegram: ignoring bot message without explicit target", "chat", msg.Chat.ID, "sender", msg.From.ID)
 			return
 		}
-		b = &botBurst{chatID: msg.Chat.ID, senderID: msg.From.ID, first: msg}
+		b = &botBurst{chatID: msg.Chat.ID, threadID: threadID, senderID: msg.From.ID, first: msg}
 		p.botBursts[key] = b
 	}
-	total := 0
-	for _, part := range b.parts {
-		total += len(part)
+	incomingRunes := utf8.RuneCountInString(msg.Text)
+	if len(b.parts) >= botBurstMaxMessages || b.runes+incomingRunes > botBurstMaxChars {
+		// Reaching a cap closes the burst immediately. Do not let dropped
+		// bubbles keep extending the timer indefinitely.
+		capped := p.detachBotBurstLocked(key, b)
+		p.botSafetyMu.Unlock()
+		p.dispatchBotBurst(flush)
+		p.dispatchBotBurst(capped)
+		slog.Warn("telegram: bot burst cap reached, closing burst", "chat", msg.Chat.ID, "sender", msg.From.ID, "message_cap", botBurstMaxMessages, "char_cap", botBurstMaxChars)
+		return
 	}
-	switch {
-	case len(b.parts) >= botBurstMaxMessages:
-		slog.Warn("telegram: bot burst message cap reached, dropping bubble", "chat", msg.Chat.ID, "sender", msg.From.ID, "cap", botBurstMaxMessages)
-	case total+len(msg.Text) > botBurstMaxChars:
-		slog.Warn("telegram: bot burst size cap reached, dropping bubble", "chat", msg.Chat.ID, "sender", msg.From.ID, "cap", botBurstMaxChars)
-	default:
-		b.parts = append(b.parts, msg.Text)
-	}
+	b.parts = append(b.parts, msg.Text)
+	b.runes += incomingRunes
 	if b.timer != nil {
 		b.timer.Stop()
 	}
-	b.timer = time.AfterFunc(p.botBurstWindow, func() { p.flushBotBurst(key) })
+	b.generation++
+	generation := b.generation
+	b.timer = time.AfterFunc(p.botBurstWindow, func() { p.flushBotBurst(key, generation) })
+	p.botSafetyMu.Unlock()
+	p.dispatchBotBurst(flush)
 }
 
 // flushBotBurst dispatches a completed burst as a single message. The loop
 // breaker and rate limiter are consulted here, once per burst, so a
 // multi-bubble turn costs exactly one turn of budget.
-func (p *Platform) flushBotBurst(key string) {
+func (p *Platform) flushBotBurst(key string, generation uint64) {
 	p.botSafetyMu.Lock()
 	b := p.botBursts[key]
-	delete(p.botBursts, key)
+	if b == nil || b.generation != generation {
+		p.botSafetyMu.Unlock()
+		return
+	}
+	b = p.detachBotBurstLocked(key, b)
 	p.botSafetyMu.Unlock()
+	p.dispatchBotBurst(b)
+}
+
+func (p *Platform) detachBotBurstLocked(key string, b *botBurst) *botBurst {
+	if b == nil || p.botBursts[key] != b {
+		return nil
+	}
+	delete(p.botBursts, key)
+	if b.timer != nil {
+		b.timer.Stop()
+	}
+	return b
+}
+
+func (p *Platform) dispatchBotBurst(b *botBurst) {
 	if b == nil || len(b.parts) == 0 || p.isStopping() {
 		return
 	}
@@ -1249,12 +1290,6 @@ func (p *Platform) flushBotBurst(key string) {
 	}
 
 	msg := b.first
-	// Bursts only aggregate group messages, so the private-chat thread ID
-	// shortcut does not apply here.
-	threadID := 0
-	if msg.Chat.IsForum {
-		threadID = msg.MessageThreadID
-	}
 	userName := msg.From.Username
 	if userName == "" {
 		userName = strings.TrimSpace(msg.From.FirstName + " " + msg.From.LastName)
@@ -1262,16 +1297,35 @@ func (p *Platform) flushBotBurst(key string) {
 	text := stripBotMention(strings.Join(b.parts, "\n\n"), p.botUsername())
 	slog.Debug("telegram: dispatching bot burst", "chat", b.chatID, "sender", b.senderID, "bubbles", len(b.parts))
 	p.dispatchMessage(&core.Message{
-		SessionKey: p.buildSessionKey(msg.Chat.ID, threadID, msg.From.ID),
+		SessionKey: p.buildSessionKey(msg.Chat.ID, b.threadID, msg.From.ID),
 		Platform:   "telegram",
 		UserID:     strconv.FormatInt(msg.From.ID, 10),
 		UserName:   userName,
 		ChatName:   msg.Chat.Title,
 		Content:    text,
 		MessageID:  strconv.Itoa(msg.ID),
-		ChannelKey: buildChannelKey(msg.Chat.ID, threadID),
-		ReplyCtx:   replyContext{chatID: msg.Chat.ID, threadID: threadID, messageID: msg.ID},
+		ChannelKey: buildChannelKey(msg.Chat.ID, b.threadID),
+		ReplyCtx:   replyContext{chatID: msg.Chat.ID, threadID: b.threadID, messageID: msg.ID},
 	}, msg)
+}
+
+// flushBotBurstsForChat closes pending bot output before a human message is
+// processed. This prevents a later undirected bubble from crossing a human
+// turn boundary while preserving already-authorized bot content.
+func (p *Platform) flushBotBurstsForChat(chatID int64) {
+	p.botSafetyMu.Lock()
+	bursts := make([]*botBurst, 0)
+	for key, b := range p.botBursts {
+		if b.chatID == chatID {
+			if detached := p.detachBotBurstLocked(key, b); detached != nil {
+				bursts = append(bursts, detached)
+			}
+		}
+	}
+	p.botSafetyMu.Unlock()
+	for _, b := range bursts {
+		p.dispatchBotBurst(b)
+	}
 }
 
 func isCommand(msg *models.Message) bool {

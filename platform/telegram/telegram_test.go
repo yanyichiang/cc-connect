@@ -1378,3 +1378,118 @@ func TestBotBurstCountsOneTurnForBreaker(t *testing.T) {
 		t.Fatalf("second burst Content = %q, want %q", msgs[1].Content, "back")
 	}
 }
+
+func TestBotBurstIsolatesForumTopics(t *testing.T) {
+	p, got := newBurstTestPlatform(50*time.Millisecond, 3)
+	first := botTextMessage(100, 7, 1, "@mybot topic one", "@mybot")
+	first.Chat.IsForum = true
+	first.MessageThreadID = 11
+	second := botTextMessage(100, 7, 2, "@mybot topic two", "@mybot")
+	second.Chat.IsForum = true
+	second.MessageThreadID = 22
+
+	p.handleMessage(context.Background(), first)
+	p.handleMessage(context.Background(), second)
+	time.Sleep(150 * time.Millisecond)
+
+	msgs := got()
+	if len(msgs) != 2 {
+		t.Fatalf("dispatches = %d, want 2 topic-isolated bursts", len(msgs))
+	}
+	keys := map[string]bool{msgs[0].SessionKey: true, msgs[1].SessionKey: true}
+	if !keys["telegram:100:11:7"] || !keys["telegram:100:22:7"] {
+		t.Fatalf("session keys = %v, want separate topic keys", keys)
+	}
+}
+
+func TestBotBurstSecondDirectedMessageStartsNewTurn(t *testing.T) {
+	p, got := newBurstTestPlatform(50*time.Millisecond, 3)
+	p.handleMessage(context.Background(), botTextMessage(100, 7, 1, "@mybot first request", "@mybot"))
+	p.handleMessage(context.Background(), botTextMessage(100, 7, 2, "@mybot second request", "@mybot"))
+	time.Sleep(150 * time.Millisecond)
+
+	msgs := got()
+	if len(msgs) != 2 {
+		t.Fatalf("dispatches = %d, want 2 logical turns", len(msgs))
+	}
+	if msgs[0].Content != "first request" || msgs[1].Content != "second request" {
+		t.Fatalf("contents = [%q, %q], want two unmerged requests", msgs[0].Content, msgs[1].Content)
+	}
+}
+
+func TestBotBurstHumanMessageClosesContinuationWindow(t *testing.T) {
+	p, got := newBurstTestPlatform(time.Second, 3)
+	p.handleMessage(context.Background(), botTextMessage(100, 7, 1, "@mybot authorized", "@mybot"))
+	human := &models.Message{
+		ID:   2,
+		Text: "human boundary",
+		Date: int(time.Now().Unix()),
+		From: &models.User{ID: 99, Username: "alice"},
+		Chat: models.Chat{ID: 100, Type: models.ChatTypeSupergroup, Title: "Test Group"},
+	}
+	p.handleMessage(context.Background(), human)
+	p.handleMessage(context.Background(), botTextMessage(100, 7, 3, "undirected after human", ""))
+	time.Sleep(50 * time.Millisecond)
+
+	msgs := got()
+	if len(msgs) != 1 || msgs[0].Content != "authorized" {
+		t.Fatalf("messages = %+v, want only the burst closed by the human boundary", msgs)
+	}
+}
+
+func TestBotBurstStaleTimerGenerationCannotFlushNewWindow(t *testing.T) {
+	p, got := newBurstTestPlatform(time.Hour, 3)
+	p.handleMessage(context.Background(), botTextMessage(100, 7, 1, "@mybot first", "@mybot"))
+	key := "100:0:7"
+	p.botSafetyMu.Lock()
+	oldGeneration := p.botBursts[key].generation
+	p.botSafetyMu.Unlock()
+	p.handleMessage(context.Background(), botTextMessage(100, 7, 2, "second", ""))
+
+	p.flushBotBurst(key, oldGeneration)
+	if msgs := got(); len(msgs) != 0 {
+		t.Fatalf("stale timer dispatched %d messages, want 0", len(msgs))
+	}
+	p.botSafetyMu.Lock()
+	currentGeneration := p.botBursts[key].generation
+	p.botSafetyMu.Unlock()
+	p.flushBotBurst(key, currentGeneration)
+	msgs := got()
+	if len(msgs) != 1 || msgs[0].Content != "first\n\nsecond" {
+		t.Fatalf("messages = %+v, want one complete current burst", msgs)
+	}
+}
+
+func TestBotBurstCharacterCapCountsRunes(t *testing.T) {
+	p, got := newBurstTestPlatform(50*time.Millisecond, 3)
+	first := "@mybot " + strings.Repeat("界", 2000)
+	second := strings.Repeat("文", 1000)
+	p.handleMessage(context.Background(), botTextMessage(100, 7, 1, first, "@mybot"))
+	p.handleMessage(context.Background(), botTextMessage(100, 7, 2, second, ""))
+	time.Sleep(150 * time.Millisecond)
+
+	msgs := got()
+	if len(msgs) != 1 {
+		t.Fatalf("dispatches = %d, want 1 Unicode burst", len(msgs))
+	}
+	if utf8.RuneCountInString(msgs[0].Content) < 3000 {
+		t.Fatalf("content runes = %d, want both Unicode bubbles preserved", utf8.RuneCountInString(msgs[0].Content))
+	}
+}
+
+func TestBotBurstCapClosesImmediately(t *testing.T) {
+	p, got := newBurstTestPlatform(time.Hour, 3)
+	p.handleMessage(context.Background(), botTextMessage(100, 7, 1, "@mybot first", "@mybot"))
+	for i := 2; i <= botBurstMaxMessages; i++ {
+		p.handleMessage(context.Background(), botTextMessage(100, 7, i, fmt.Sprintf("part %d", i), ""))
+	}
+	p.handleMessage(context.Background(), botTextMessage(100, 7, 99, "over cap", ""))
+
+	msgs := got()
+	if len(msgs) != 1 {
+		t.Fatalf("dispatches = %d, want immediate capped-burst dispatch", len(msgs))
+	}
+	if strings.Contains(msgs[0].Content, "over cap") {
+		t.Fatal("over-cap bubble must not be appended")
+	}
+}
