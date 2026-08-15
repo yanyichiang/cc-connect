@@ -1179,14 +1179,14 @@ func (p *Platform) resetBotSafety(chatID int64) {
 // gate would silently drop the remaining content, and the loop breaker would
 // count each bubble as a separate turn.
 type botBurst struct {
-	chatID   int64
-	threadID int
-	senderID int64
-	first    *models.Message
-	parts    []string
-	runes    int
+	chatID     int64
+	threadID   int
+	senderID   int64
+	first      *models.Message
+	parts      []string
+	runes      int
 	generation uint64
-	timer    *time.Timer
+	timer      *time.Timer
 }
 
 const (
