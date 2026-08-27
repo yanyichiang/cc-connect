@@ -1700,6 +1700,47 @@ func TestProcessInteractiveEvents_CompactProgressCoalescesThinkingAndToolUse(t *
 	}
 }
 
+func TestProcessInteractiveEvents_ThinkingBoundaryDoesNotResendFlushedText(t *testing.T) {
+	p := &stubCompactProgressPlatform{stubPlatformEngine: stubPlatformEngine{n: "test"}}
+	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+	e.SetDisplayConfig(DisplayCfg{
+		Mode:             "full",
+		ThinkingMessages: true,
+		ThinkingMaxLen:   300,
+		ToolMaxLen:       500,
+		ToolMessages:     true,
+	})
+	e.SetReplyFooterEnabled(false)
+
+	sessionKey := "test:user1"
+	session := e.sessions.GetOrCreateActive(sessionKey)
+	agentSession := newControllableSession("s-thinking-boundary")
+	state := &interactiveState{
+		agentSession: agentSession,
+		platform:     p,
+		replyCtx:     "ctx-thinking-boundary",
+	}
+	e.interactiveStates[sessionKey] = state
+
+	const beforeThinking = "A long answer already streamed before thinking."
+	const afterThinking = " Final tail."
+	fullResponse := beforeThinking + afterThinking
+	agentSession.events <- Event{Type: EventText, Content: beforeThinking}
+	agentSession.events <- Event{Type: EventThinking, Content: "Checking one detail"}
+	agentSession.events <- Event{Type: EventText, Content: afterThinking}
+	agentSession.events <- Event{Type: EventResult, Content: fullResponse, Done: true}
+
+	e.processInteractiveEvents(state, session, e.sessions, sessionKey, "m-thinking-boundary", time.Now(), nil, nil, state.replyCtx)
+
+	starts := p.getPreviewStarts()
+	if len(starts) == 0 || starts[0] != beforeThinking {
+		t.Fatalf("preview starts = %#v, want the first preview to be the pre-thinking prefix", starts)
+	}
+	if got := p.getSent(); len(got) != 1 || got[0] != afterThinking {
+		t.Fatalf("sent = %#v, want only the unsent final tail", got)
+	}
+}
+
 func TestProcessInteractiveEvents_CardProgressUsesCardTemplate(t *testing.T) {
 	p := &stubCompactProgressPlatform{
 		stubPlatformEngine: stubPlatformEngine{n: "feishu"},
